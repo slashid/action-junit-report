@@ -57075,13 +57075,24 @@ function limitAnnotation(annotation) {
         raw_details: truncateBytes(annotation.raw_details, ANNOTATION_TEXT_MAX_BYTES)
     };
 }
+/**
+ * The one-line summary of a check, e.g. "10 tests run, 8 passed, 1 skipped, 1 failed, 1 flaky, 2 retries."
+ * Flaky tests and retries are only mentioned when there are some (they need check_retries).
+ */
+function buildTitle(testResult) {
+    let title = `${testResult.totalCount} tests run, ${testResult.passed} passed, ${testResult.skipped} skipped, ${testResult.failed} failed`;
+    if (testResult.flaky > 0) {
+        title += `, ${testResult.flaky} flaky`;
+    }
+    if (testResult.retried > 0) {
+        title += `, ${testResult.retried} ${testResult.retried === 1 ? 'retry' : 'retries'}`;
+    }
+    return `${title}.`;
+}
 async function annotateTestResult(testResult, token, headSha, checkAnnotations, annotateOnly, updateCheck, annotateNotice, jobName) {
     const annotations = testResult.globalAnnotations.filter(annotation => annotateNotice || annotation.annotation_level !== 'notice');
     const foundResults = testResult.totalCount > 0 || testResult.skipped > 0;
-    let title = 'No test results found!';
-    if (foundResults) {
-        title = `${testResult.totalCount} tests run, ${testResult.passed} passed, ${testResult.skipped} skipped, ${testResult.failed} failed.`;
-    }
+    const title = foundResults ? buildTitle(testResult) : 'No test results found!';
     info(`ℹ️ - ${testResult.checkName} - ${title}`);
     const conclusion = testResult.failed <= 0 ? 'success' : 'failure';
     for (const annotation of annotations) {
@@ -64342,7 +64353,7 @@ async function resolvePath(workspace, transformedFileName, excludeSources, follo
  * https://github.com/mikepenz/action-junit-report/
  */
 async function parseFile(file, suiteRegex = '', // no-op
-includePassed = false, annotateNotice = false, checkRetries = false, excludeSources = ['/build/', '/__pycache__/', '/node_modules/'], checkTitleTemplate = undefined, breadCrumbDelimiter = '/', testFilesPrefix = '', transformer = [], followSymlink = false, annotationsLimit = -1, truncateStackTraces = true, failOnParseError = false, globalAnnotations = [], resolveIgnoreClassname = false) {
+includePassed = false, annotateNotice = false, checkRetries = false, excludeSources = ['/build/', '/__pycache__/', '/node_modules/'], checkTitleTemplate = undefined, breadCrumbDelimiter = '/', testFilesPrefix = '', transformer = [], followSymlink = false, annotationsLimit = -1, truncateStackTraces = true, failOnParseError = false, globalAnnotations = [], resolveIgnoreClassname = false, annotateFlaky = false) {
     core_debug(`Parsing file ${file}`);
     const data = external_fs_namespaceObject.readFileSync(file, 'utf8');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -64363,7 +64374,7 @@ includePassed = false, annotateNotice = false, checkRetries = false, excludeSour
         return undefined;
     }
     const testResult = await parseSuite(testsuite, suiteRegex, // no-op
-    '', breadCrumbDelimiter, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, annotationsLimit, truncateStackTraces, globalAnnotations, resolveIgnoreClassname);
+    '', breadCrumbDelimiter, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, annotationsLimit, truncateStackTraces, globalAnnotations, resolveIgnoreClassname, annotateFlaky);
     if (testResult !== undefined) {
         if (!testResult.name) {
             testResult.name = external_path_namespaceObject.basename(file);
@@ -64406,6 +64417,7 @@ function addToModuleResults(moduleResults, checkName, summary, results, moduleRe
                 failed: 0,
                 passed: 0,
                 retried: 0,
+                flaky: 0,
                 time: 0,
                 foundFiles: 0,
                 globalAnnotations: [],
@@ -64418,6 +64430,7 @@ function addToModuleResults(moduleResults, checkName, summary, results, moduleRe
         moduleResult.failed += actual.failedCount;
         moduleResult.passed += actual.passedCount;
         moduleResult.retried += actual.retriedCount;
+        moduleResult.flaky += actual.flakyCount;
         moduleResult.time += actual.time;
         moduleResult.foundFiles += 1;
         // no spread: a large report would exceed the maximum number of arguments
@@ -64439,6 +64452,7 @@ function ungroupTestResult(testResult) {
         failed: actual.failedCount,
         passed: actual.passedCount,
         retried: actual.retriedCount,
+        flaky: actual.flakyCount,
         time: actual.time,
         foundFiles: 1,
         globalAnnotations: collectAnnotations(actual),
@@ -64451,7 +64465,7 @@ function templateVar(varName) {
 async function parseSuite(
 /* eslint-disable  @typescript-eslint/no-explicit-any */
 suite, suiteRegex, // no-op
-breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = false, checkRetries = false, excludeSources, checkTitleTemplate = undefined, testFilesPrefix = '', transformer, followSymlink, annotationsLimit, truncateStackTraces, globalAnnotations, resolveIgnoreClassname = false) {
+breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = false, checkRetries = false, excludeSources, checkTitleTemplate = undefined, testFilesPrefix = '', transformer, followSymlink, annotationsLimit, truncateStackTraces, globalAnnotations, resolveIgnoreClassname = false, annotateFlaky = false) {
     if (!suite) {
         // not a valid suite, return fast
         return undefined;
@@ -64465,6 +64479,7 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
     let failedCount = 0;
     let passedCount = 0;
     let retriedCount = 0;
+    let flakyCount = 0;
     let time = 0;
     const annotations = [];
     // parse testCases
@@ -64473,13 +64488,14 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
         const suiteFile = suite._attributes !== undefined ? suite._attributes.file : null;
         const suiteLine = suite._attributes !== undefined ? suite._attributes.line : null;
         const limit = annotationsLimit >= 0 ? annotationsLimit - globalAnnotations.length : annotationsLimit;
-        const parsedTestCases = await parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testcases, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, truncateStackTraces, limit, resolveIgnoreClassname);
+        const parsedTestCases = await parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testcases, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, truncateStackTraces, limit, resolveIgnoreClassname, annotateFlaky);
         // expand global annotations array
         totalCount += parsedTestCases.totalCount;
         skippedCount += parsedTestCases.skippedCount;
         failedCount += parsedTestCases.failedCount;
         passedCount += parsedTestCases.passedCount;
         retriedCount += parsedTestCases.retriedCount;
+        flakyCount += parsedTestCases.flakyCount;
         time += parsedTestCases.time;
         annotations.push(...parsedTestCases.annotations);
         globalAnnotations.push(...parsedTestCases.annotations);
@@ -64493,6 +64509,7 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
             failedCount,
             passedCount,
             retriedCount,
+            flakyCount,
             time,
             annotations,
             globalAnnotations,
@@ -64510,7 +64527,7 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
     const childSuiteResults = [];
     const childBreadCrumb = suiteName ? `${breadCrumb}${suiteName}${breadCrumbDelimiter}` : breadCrumb;
     for (const childSuite of childTestSuites) {
-        const childSuiteResult = await parseSuite(childSuite, suiteRegex, childBreadCrumb, breadCrumbDelimiter, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, annotationsLimit, truncateStackTraces, globalAnnotations, resolveIgnoreClassname);
+        const childSuiteResult = await parseSuite(childSuite, suiteRegex, childBreadCrumb, breadCrumbDelimiter, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, annotationsLimit, truncateStackTraces, globalAnnotations, resolveIgnoreClassname, annotateFlaky);
         if (childSuiteResult) {
             childSuiteResults.push(childSuiteResult);
             totalCount += childSuiteResult.totalCount;
@@ -64518,6 +64535,7 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
             failedCount += childSuiteResult.failedCount;
             passedCount += childSuiteResult.passedCount;
             retriedCount += childSuiteResult.retriedCount;
+            flakyCount += childSuiteResult.flakyCount;
             time += childSuiteResult.time;
         }
         // skip out if we reached our annotations limit
@@ -64529,6 +64547,7 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
                 failedCount,
                 passedCount,
                 retriedCount,
+                flakyCount,
                 time,
                 annotations,
                 globalAnnotations,
@@ -64543,6 +64562,7 @@ breadCrumb, breadCrumbDelimiter = '/', includePassed = false, annotateNotice = f
         failedCount,
         passedCount,
         retriedCount,
+        flakyCount,
         time,
         annotations,
         globalAnnotations,
@@ -64639,7 +64659,22 @@ async function createTestCaseAnnotation(testcase, issue, failureIndex, totalFail
         time: testTime
     };
 }
-async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testcases, includePassed = false, annotateNotice = false, checkRetries = false, excludeSources, checkTitleTemplate = undefined, testFilesPrefix = '', transformer, followSymlink, truncateStackTraces, limit = -1, resolveIgnoreClassname = false) {
+function isSkipped(testcase) {
+    return Boolean(testcase.skipped || testcase._attributes.status === 'disabled' || testcase._attributes.status === 'ignored');
+}
+/** How good an attempt of a retried test is, when picking the one to report: Success > Failure > Skip. */
+var AttemptRank;
+(function (AttemptRank) {
+    AttemptRank[AttemptRank["Skipped"] = 0] = "Skipped";
+    AttemptRank[AttemptRank["Failed"] = 1] = "Failed";
+    AttemptRank[AttemptRank["Passed"] = 2] = "Passed";
+})(AttemptRank || (AttemptRank = {}));
+function attemptRank(testcase) {
+    if (isSkipped(testcase))
+        return AttemptRank.Skipped;
+    return testcase.failure || testcase.error ? AttemptRank.Failed : AttemptRank.Passed;
+}
+async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testcases, includePassed = false, annotateNotice = false, checkRetries = false, excludeSources, checkTitleTemplate = undefined, testFilesPrefix = '', transformer, followSymlink, truncateStackTraces, limit = -1, resolveIgnoreClassname = false, annotateFlaky = false) {
     const toIssueArray = (value) => {
         if (!value)
             return [];
@@ -64649,46 +64684,55 @@ async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testc
     let totalCount = 0;
     let skippedCount = 0;
     let retriedCount = 0;
+    let flakyCount = 0;
     let time = 0;
     if (checkRetries) {
         // identify duplicates in case of flaky tests, and remove them
         // Use a compound key including name, classname (if available), and file (if available)
         // to prevent accidental duplicate matches across different test classes/files
         const testcaseMap = new Map();
+        const flakyKeys = new Set();
         for (const testcase of testcases) {
             const name = testcase._attributes.name;
             const classname = testcase._attributes.classname || '';
             const file = testcase._attributes.file || '';
             const key = `${name}|${classname}|${file}`;
             if (testcaseMap.get(key) !== undefined) {
-                // testcase with matching key exists - this is a flaky test
-                const failed = testcase.failure || testcase.error;
+                // testcase with matching key exists - this test was retried
                 const previous = testcaseMap.get(key);
-                const previousFailed = previous.failure || previous.error;
+                const rank = attemptRank(testcase);
+                const previousRank = attemptRank(previous);
                 // Increment retry count for each additional occurrence
                 const currentRetries = (previous.retries || 0) + 1;
-                if (!failed) {
-                    // Current execution is successful - use this as the final result
-                    // The test is flaky but ultimately passed
+                retriedCount += 1;
+                if (rank >= previousRank) {
+                    // Success beats failure beats skip, and the latest attempt wins among equals.
+                    // The failed attempts a testcase carries are the ones before it, in order.
                     testcase.retries = currentRetries;
+                    testcase.failedAttempts =
+                        previousRank === AttemptRank.Failed ? [...previous.failedAttempts, previous] : previous.failedAttempts;
                     testcaseMap.set(key, testcase);
-                    retriedCount += 1;
-                    core_debug(`Flaky test succeeded after retry for: ${key}`);
-                }
-                else if (!previousFailed) {
-                    // Previous was successful, current failed - keep the successful one
-                    previous.retries = currentRetries;
-                    retriedCount += 1;
-                    core_debug(`Flaky test: keeping success, dropping failure for: ${key}`);
+                    core_debug(`Retried test, keeping the latest attempt for: ${key}`);
                 }
                 else {
-                    // Both failed - keep tracking retries but keep the previous
+                    // A worse attempt than the kept one: keep the previous result, remembering a failure in case it is a success
                     previous.retries = currentRetries;
-                    retriedCount += 1;
-                    core_debug(`Flaky test: multiple failures for: ${key}`);
+                    if (rank === AttemptRank.Failed) {
+                        previous.failedAttempts.push(testcase);
+                    }
+                    core_debug(`Retried test, keeping the better attempt for: ${key}`);
+                }
+                // A success and a failure of the same test make it flaky. Counted once, the first time they meet.
+                // retriedCount above counts every extra attempt, so a test retried twice adds 2 there but only 1 here.
+                const kept = testcaseMap.get(key);
+                if (attemptRank(kept) === AttemptRank.Passed && kept.failedAttempts.length > 0 && !flakyKeys.has(key)) {
+                    flakyKeys.add(key);
+                    flakyCount++;
                 }
             }
             else {
+                // Every kept testcase carries the failed attempts that are not itself: a passing one reports them as flaky.
+                testcase.failedAttempts = [];
                 testcaseMap.set(key, testcase);
             }
         }
@@ -64704,7 +64748,7 @@ async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testc
         const errorIssues = toIssueArray(testcase.error);
         const issues = [...failureIssues, ...errorIssues];
         const testFailure = issues.length > 0; // test failed
-        const skip = testcase.skipped || testcase._attributes.status === 'disabled' || testcase._attributes.status === 'ignored';
+        const skip = isSkipped(testcase);
         const failed = testFailure && !skip; // test failure, but was skipped -> don't fail if a ignored test failed
         const success = !testFailure; // not a failure -> thus a success
         const annotationLevel = success || skip ? 'notice' : 'failure'; // a skipped test shall not fail the run
@@ -64721,10 +64765,23 @@ async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testc
                 ? testcase.flakyFailure.length
                 : 1
             : 0;
+        // A flaky test (failed, then passed on retry): report each failed attempt as a warning with its failure
+        // details, so the report shows what failed even though the test counts as passed.
+        const flakyAttempts = annotateFlaky && !testFailure && !skip ? testcase.failedAttempts || [] : [];
+        for (let attemptIndex = 0; attemptIndex < flakyAttempts.length; attemptIndex++) {
+            const attempt = flakyAttempts[attemptIndex];
+            const attemptIssues = [...toIssueArray(attempt.failure), ...toIssueArray(attempt.error)];
+            const attemptAnnotation = await createTestCaseAnnotation(attempt, attemptIssues[0] ?? null, 0, 1, suiteName, suiteFile, suiteLine, breadCrumb, attempt._attributes.time === undefined ? 0 : parseFloat(attempt._attributes.time), false, false, 'warning', 0, annotateNotice, true, excludeSources, checkTitleTemplate, testFilesPrefix, transformer, followSymlink, truncateStackTraces, resolveIgnoreClassname);
+            attemptAnnotation.title = `${attemptAnnotation.title} (flaky: failed attempt ${attemptIndex + 1}/${flakyAttempts.length})`;
+            attemptAnnotation.status = 'success'; // the test passed in the end, this must not count as a failure
+            attemptAnnotation.retries = 0;
+            annotations.push(attemptAnnotation);
+        }
+        const isFlaky = flakyAttempts.length > 0;
         // If this isn't reported as a failure and processing all passed tests
         // isn't enabled, then skip the rest of the processing.
         // Exception: if the test has flaky failures, always process it to track retries
-        if (annotationLevel !== 'failure' && !includePassed && flakyFailuresCount === 0) {
+        if (annotationLevel !== 'failure' && !includePassed && flakyFailuresCount === 0 && !isFlaky) {
             continue;
         }
         // Handle multiple failures/errors or single case (success/skip).
@@ -64748,6 +64805,7 @@ async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testc
         failedCount,
         passedCount,
         retriedCount,
+        flakyCount,
         time,
         annotations
     };
@@ -64760,7 +64818,7 @@ async function parseTestCases(suiteName, suiteFile, suiteLine, breadCrumb, testc
  * https://github.com/mikepenz/action-junit-report/
  */
 async function parseTestReports(checkName, summary, reportPaths, suiteRegex, // no-op
-includePassed = false, annotateNotice = false, checkRetries = false, excludeSources, checkTitleTemplate = undefined, breadCrumbDelimiter, testFilesPrefix = '', transformer = [], followSymlink = false, annotationsLimit = -1, truncateStackTraces = true, failOnParseError = false, resolveIgnoreClassname = false) {
+includePassed = false, annotateNotice = false, checkRetries = false, excludeSources, checkTitleTemplate = undefined, breadCrumbDelimiter, testFilesPrefix = '', transformer = [], followSymlink = false, annotationsLimit = -1, truncateStackTraces = true, failOnParseError = false, resolveIgnoreClassname = false, annotateFlaky = false) {
     core_debug(`Process test report for: ${reportPaths} (${checkName})`);
     const files = await glob(reportPaths, { follow: followSymlink });
     const globalAnnotations = [];
@@ -64770,20 +64828,22 @@ includePassed = false, annotateNotice = false, checkRetries = false, excludeSour
     let failed = 0;
     let passed = 0;
     let retried = 0;
+    let flaky = 0;
     let time = 0;
     let foundFiles = 0;
     for (const file of files) {
         foundFiles++;
         core_debug(`Parsing report file: ${file}`);
-        const testResult = await parseFile(file, suiteRegex, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, breadCrumbDelimiter, testFilesPrefix, transformer, followSymlink, annotationsLimit, truncateStackTraces, failOnParseError, globalAnnotations, resolveIgnoreClassname);
+        const testResult = await parseFile(file, suiteRegex, includePassed, annotateNotice, checkRetries, excludeSources, checkTitleTemplate, breadCrumbDelimiter, testFilesPrefix, transformer, followSymlink, annotationsLimit, truncateStackTraces, failOnParseError, globalAnnotations, resolveIgnoreClassname, annotateFlaky);
         if (!testResult)
             continue;
-        const { totalCount: c, skippedCount: s, failedCount: f, passedCount: p, retriedCount: r, time: t } = testResult;
+        const { totalCount: c, skippedCount: s, failedCount: f, passedCount: p, retriedCount: r, flakyCount: fl, time: t } = testResult;
         totalCount += c;
         skipped += s;
         failed += f;
         passed += p;
         retried += r;
+        flaky += fl;
         time += t;
         testResults.push(testResult);
         if (annotationsLimit > 0 && globalAnnotations.length >= annotationsLimit) {
@@ -64798,6 +64858,7 @@ includePassed = false, annotateNotice = false, checkRetries = false, excludeSour
         failed,
         passed,
         retried,
+        flaky,
         time,
         foundFiles,
         globalAnnotations,
@@ -65187,6 +65248,7 @@ async function run() {
         const skipAnnotations = getInput('skip_annotations') === 'true';
         const truncateStackTraces = getBooleanInput('truncate_stack_traces');
         const resolveIgnoreClassname = getBooleanInput('resolve_ignore_classname');
+        const annotateFlaky = getBooleanInput('annotate_flaky');
         if (excludeSources.length === 0) {
             excludeSources = ['/build/', '/__pycache__/'];
         }
@@ -65203,6 +65265,7 @@ async function run() {
             failed: 0,
             passed: 0,
             retried: 0,
+            flaky: 0,
             time: 0,
             foundFiles: 0,
             globalAnnotations: [],
@@ -65210,12 +65273,13 @@ async function run() {
         };
         info(`Preparing ${reportsCount} report as configured.`);
         for (let i = 0; i < reportsCount; i++) {
-            const testResult = await parseTestReports(retrieve('checkName', checkName, i, reportsCount), retrieve('summary', summary, i, reportsCount), retrieve('reportPaths', reportPaths, i, reportsCount), retrieve('suiteRegex', suiteRegex, i, reportsCount), includePassed, annotateNotice, checkRetries, excludeSources, retrieve('checkTitleTemplate', checkTitleTemplate, i, reportsCount), breadCrumbDelimiter, retrieve('testFilesPrefix', testFilesPrefix, i, reportsCount), transformers, followSymlink, annotationsLimit, truncateStackTraces, failOnParseError, resolveIgnoreClassname);
+            const testResult = await parseTestReports(retrieve('checkName', checkName, i, reportsCount), retrieve('summary', summary, i, reportsCount), retrieve('reportPaths', reportPaths, i, reportsCount), retrieve('suiteRegex', suiteRegex, i, reportsCount), includePassed, annotateNotice, checkRetries, excludeSources, retrieve('checkTitleTemplate', checkTitleTemplate, i, reportsCount), breadCrumbDelimiter, retrieve('testFilesPrefix', testFilesPrefix, i, reportsCount), transformers, followSymlink, annotationsLimit, truncateStackTraces, failOnParseError, resolveIgnoreClassname, annotateFlaky);
             mergedResult.totalCount += testResult.totalCount;
             mergedResult.skipped += testResult.skipped;
             mergedResult.failed += testResult.failed;
             mergedResult.passed += testResult.passed;
             mergedResult.retried += testResult.retried;
+            mergedResult.flaky += testResult.flaky;
             mergedResult.time += testResult.time;
             if (moduleRegex) {
                 addToModuleResults(moduleResults, testResult.checkName, testResult.summary, testResult.testResults, moduleRegex);
@@ -65235,6 +65299,7 @@ async function run() {
         setOutput('skipped', mergedResult.skipped);
         setOutput('failed', mergedResult.failed);
         setOutput('retried', mergedResult.retried);
+        setOutput('flaky', mergedResult.flaky);
         setOutput('time', mergedResult.time);
         if (!(mergedResult.totalCount > 0 || mergedResult.skipped > 0) && requireTests) {
             setFailed(`❌ No test results found for ${checkName}`);
