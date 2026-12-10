@@ -111,7 +111,7 @@ inputs:
     required: false
     default: 'false'
   flaky_summary:
-    description: 'Include table with all flaky results in summary'
+    description: 'Include table with all flaky results in summary. With check_retries, this also lists the tests that failed and then passed on a retry (even without include_passed), adds the number of flaky tests to the passed count of the summary table, and the numbers of flaky tests and of retried attempts to the title of the check'
     required: false
     default: 'false'
   verbose_summary:
@@ -192,6 +192,10 @@ outputs:
     description: 'The count of all skipped tests'
   failed:
     description: 'The count of all failed tests'
+  retried:
+    description: 'The number of retry attempts: every extra execution of a test that was run more than once (needs check_retries)'
+  flaky:
+    description: 'The number of distinct flaky tests: tests that were retried and passed in the end (needs check_retries)'
   time:
     description: 'The total time taken for all the tests'
   summary:
