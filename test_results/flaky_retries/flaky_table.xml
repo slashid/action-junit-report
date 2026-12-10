@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="shop/checkout" tests="16" failures="4" skipped="2" time="9.0">
+    <!-- One testcase per attempt, as gotestsum writes them when it reruns failed tests. -->
+
+    <!-- passes at the first attempt: not retried -->
+    <testcase classname="shop.CheckoutTest" name="passes_first_try" time="0.1" />
+
+    <!-- flaky: failed, then passed -->
+    <testcase classname="shop.CheckoutTest" name="flaky_once" time="0.5"><failure message="timeout">timeout waiting for the payment gateway</failure></testcase>
+    <testcase classname="shop.CheckoutTest" name="flaky_once" time="0.5" />
+
+    <!-- flaky: failed twice, then passed -->
+    <testcase classname="shop.CheckoutTest" name="flaky_twice" time="0.5"><failure message="boom">boom</failure></testcase>
+    <testcase classname="shop.CheckoutTest" name="flaky_twice" time="0.5"><failure message="boom">boom</failure></testcase>
+    <testcase classname="shop.CheckoutTest" name="flaky_twice" time="0.5" />
+
+    <!-- passed first, failed on a later attempt: the success is kept -->
+    <testcase classname="shop.CheckoutTest" name="pass_then_fail" time="0.5" />
+    <testcase classname="shop.CheckoutTest" name="pass_then_fail" time="0.5"><failure message="late">late failure</failure></testcase>
+
+    <!-- passed every time it ran: retried, but not flaky -->
+    <testcase classname="shop.CheckoutTest" name="passes_twice" time="0.2" />
+    <testcase classname="shop.CheckoutTest" name="passes_twice" time="0.2" />
+
+    <!-- never passed: a real failure, retried -->
+    <testcase classname="shop.CheckoutTest" name="always_fails" time="0.5"><failure message="nope">nope</failure></testcase>
+    <testcase classname="shop.CheckoutTest" name="always_fails" time="0.5"><failure message="nope">nope</failure></testcase>
+    <testcase classname="shop.CheckoutTest" name="always_fails" time="0.5"><failure message="nope">nope</failure></testcase>
+
+    <!-- failed, then skipped: the failure is kept -->
+    <testcase classname="shop.CheckoutTest" name="fail_then_skip" time="0.5"><failure message="nope">nope</failure></testcase>
+    <testcase classname="shop.CheckoutTest" name="fail_then_skip" time="0.0"><skipped /></testcase>
+
+    <!-- skipped on every attempt -->
+    <testcase classname="shop.CheckoutTest" name="skipped_twice" time="0.0"><skipped /></testcase>
+    <testcase classname="shop.CheckoutTest" name="skipped_twice" time="0.0"><skipped /></testcase>
+  </testsuite>
+</testsuites>
